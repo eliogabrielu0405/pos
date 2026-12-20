@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.amplify-hosting/
+server/data/*.sqlite
+server/data/*.sqlite-wal
+server/data/*.sqlite-shm
+server/data/db.json
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+Thumbs.db
