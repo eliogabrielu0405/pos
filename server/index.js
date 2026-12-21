@@ -1,3 +1,4 @@
+import './loadEnv.js';
 import express from 'express';
 import cors from 'cors';
 import fs from 'node:fs';
@@ -6,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 import {
   loadDb,
   saveDb,
+  ensureDbReady,
+  flushPendingDbWrites,
   uid,
   slugify,
   getDatabaseEngineStatus,
@@ -64,9 +67,42 @@ app.use(
   })
 );
 
-// Inicializar SQLite y sincronizar tasa BCV al arranque
-loadDb();
+// Inicializar base de datos (Amazon DynamoDB en Cloud o SQLite WAL en Local) y tasa BCV
+ensureDbReady().catch((err) => {
+  console.error('[DB Startup Warning]', err.message);
+});
 syncLiveBcvRate().catch(() => {});
+
+// Middleware de sincronización transaccional (garantiza lectura fresca y flush completo en AWS Lambda / DynamoDB)
+app.use('/api', async (req, res, next) => {
+  try {
+    const isMutation = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
+    await ensureDbReady({ forceRefresh: isMutation });
+
+    const origJson = res.json.bind(res);
+    res.json = (body) => {
+      flushPendingDbWrites()
+        .then(() => origJson(body))
+        .catch((err) => {
+          console.error('[DB Flush Error]', err);
+          if (!res.headersSent) {
+            res.status(500);
+            origJson({
+              error: `Error guardando en base de datos (${err.name || 'DB'}): ${err.message}`,
+            });
+          }
+        });
+      return res;
+    };
+
+    next();
+  } catch (err) {
+    console.error('[DB Hydration Error]', err);
+    res.status(500).json({
+      error: `Error conectando con la base de datos (${err.name || 'DB'}): ${err.message}`,
+    });
+  }
+});
 
 function formatControlNumber(seq) {
   return `00-${String(seq).padStart(8, '0')}`;
@@ -3223,7 +3259,8 @@ if (fs.existsSync(distDir)) {
 }
 
 app.listen(PORT, () => {
+  const engineInfo = getDatabaseEngineStatus();
   console.log(
-    `FacturaVE SaaS (SQLite WAL + PA 00093 Completo) corriendo en http://localhost:${PORT}`
+    `FacturaVE SaaS (${engineInfo.engine} · PA 00093 Completo) corriendo en http://localhost:${PORT}`
   );
 });

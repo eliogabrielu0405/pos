@@ -5,6 +5,12 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { hashPassword } from './auth.js';
 import { getDefaultGatewaysConfig } from './gateways.js';
+import {
+  getDynamoConfig,
+  readAllFromDynamoDb,
+  persistDiffToDynamoDb,
+  getDynamoEngineMetrics,
+} from './dynamoStore.js';
 
 const require = createRequire(import.meta.url);
 let DatabaseSync = null;
@@ -821,8 +827,73 @@ function persistStateToSqlite(sql, state) {
   }
 }
 
+let inflightHydration = null;
+let lastDynamoHydrateMs = 0;
+let dynamoWriteQueue = Promise.resolve();
+let activeDynamoWrite = null;
+
+export async function ensureDbReady({ forceRefresh = false } = {}) {
+  const ddbCfg = getDynamoConfig();
+  if (!ddbCfg.enabled) {
+    return loadDb();
+  }
+
+  const cacheExpired = Date.now() - lastDynamoHydrateMs > 2500;
+  if (dbCache && !forceRefresh && !cacheExpired) {
+    return dbCache;
+  }
+
+  if (inflightHydration) {
+    return inflightHydration;
+  }
+
+  inflightHydration = (async () => {
+    // Asegurar que cualquier escritura previa en vuelo haya terminado antes de releer
+    if (activeDynamoWrite) {
+      await activeDynamoWrite.catch(() => {});
+    }
+
+    const remoteState = await readAllFromDynamoDb(COLLECTION_TABLES);
+    if (!remoteState) {
+      dbCache = createSeedData();
+      ensureSaasSchema(dbCache);
+      await persistDiffToDynamoDb(dbCache, COLLECTION_TABLES, {
+        fullOverwrite: true,
+      });
+    } else {
+      dbCache = remoteState;
+      if (ensureSaasSchema(dbCache)) {
+        await persistDiffToDynamoDb(dbCache, COLLECTION_TABLES);
+      }
+    }
+    lastDynamoHydrateMs = Date.now();
+    return dbCache;
+  })();
+
+  try {
+    return await inflightHydration;
+  } finally {
+    inflightHydration = null;
+  }
+}
+
+export async function flushPendingDbWrites() {
+  if (!activeDynamoWrite) return;
+  const pending = activeDynamoWrite;
+  activeDynamoWrite = null;
+  await pending;
+}
+
 export function loadDb() {
   if (dbCache) return dbCache;
+
+  if (getDynamoConfig().enabled) {
+    // Si alguien invoca loadDb() sincrónicamente antes del primer ensureDbReady(), inicializa memoria temporal
+    dbCache = createSeedData();
+    ensureSaasSchema(dbCache);
+    return dbCache;
+  }
+
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
@@ -867,6 +938,18 @@ export function loadDb() {
 
 export function saveDb() {
   if (!dbCache) return;
+
+  if (getDynamoConfig().enabled) {
+    const writePromise = dynamoWriteQueue.then(() =>
+      persistDiffToDynamoDb(dbCache, COLLECTION_TABLES)
+    );
+    activeDynamoWrite = writePromise;
+    // Mantener viva la cola aunque falle una operación puntual, pero dejando que activeDynamoWrite rechace
+    dynamoWriteQueue = writePromise.catch(() => {});
+    lastDynamoHydrateMs = Date.now();
+    return;
+  }
+
   if (!DatabaseSync) {
     if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
     fs.writeFileSync(LEGACY_JSON_PATH, JSON.stringify(dbCache, null, 2));
@@ -877,13 +960,19 @@ export function saveDb() {
 }
 
 export function getDatabaseEngineStatus() {
+  if (getDynamoConfig().enabled) {
+    return {
+      ...getDynamoEngineMetrics(),
+      tablesCount: COLLECTION_TABLES.length + 1,
+    };
+  }
   if (!DatabaseSync) {
     const sizeBytes = fs.existsSync(LEGACY_JSON_PATH)
       ? fs.statSync(LEGACY_JSON_PATH).size
       : 0;
     return {
       engine: IS_AWS_LAMBDA
-        ? 'AWS Amplify Compute (/tmp Fallback — pendiente DynamoDB)'
+        ? 'AWS Amplify Compute (/tmp Temporal — configura DYNAMODB_TABLE)'
         : 'JSON Local Store',
       journalMode: 'json',
       acidTransactions: false,
